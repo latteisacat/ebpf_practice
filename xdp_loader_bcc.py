@@ -1,13 +1,13 @@
 # =====================================================================================
-# xdp_loader_libbpf.py
+# xdp_loader_bcc.py
 #
-# 기능: C언어로 작성되고 미리 컴파일된 eBPF 오브젝트 파일(xdp_ip_changer_kern.o)을
+# 기능: C언어로 작성된 eBPF 소스 파일(xdp_ip_changer_kern.c)을 런타임에 컴파일하여
 # 커널에 로드하고, 사용자가 지정한 네트워크 인터페이스의 XDP hook에 연결(attach)합니다.
-# 환경: 이 스크립트는 'libbpf-python' 라이브러리를 사용합니다.
+# 환경: 이 스크립트는 'bcc' 라이브러리를 사용합니다.
 #
 # 실행 전 필요사항:
-# 1. pip install libbpf
-# 2. clang -g -O2 -target bpf -c xdp_ip_changer_kern.c -o xdp_ip_changer_kern.o
+# 1. sudo apt-get install python3-bcc (또는 사용하는 배포판에 맞는 bcc 설치)
+# 2. xdp_ip_changer_kern.c 파일이 같은 디렉토리에 있어야 합니다.
 # =====================================================================================
 
 # 'usr/bin/env python3'는 이 스크립트를 파이썬3로 실행하라고 시스템에 알려주는 관례입니다.
@@ -19,7 +19,7 @@
 import time         # 스크립트가 종료되지 않고 계속 실행되도록 `time.sleep()`을 사용하기 위함
 import argparse     # `-i eth0`와 같은 커맨드 라인 인자를 쉽게 파싱하기 위함
 import sys          # 오류 메시지를 표준 에러(stderr)로 출력하기 위함
-from libbpf import BPF # eBPF 오브젝트 파일을 로드하고 관리하는 핵심 라이브러리
+from bcc import BPF # libbpf 대신 bcc 라이브러리를 임포트합니다.
 
 # =====================================================================================
 # 2. 커맨드 라인 인자 파싱 (Command-line Argument Parsing)
@@ -38,8 +38,10 @@ args = parser.parse_args()
 # 3. 변수 설정 (Variable Setup)
 # =====================================================================================
 device = args.interface               # 사용자가 입력한 인터페이스 이름을 변수에 저장
-obj_file = "xdp_ip_changer_kern.o" # 로드할 eBPF 오브젝트 파일의 경로
-
+# bcc는 C 소스 파일을 직접 컴파일하므로, .c 파일 경로를 지정합니다.
+c_file = "xdp_ip_changer_kern.c"
+# finally 블록에서도 b 객체를 사용하기 위해 미리 None으로 초기화합니다.
+b = None
 
 # =====================================================================================
 # 4. eBPF 프로그램 로드 및 연결 (BPF Program Load & Attach)
@@ -48,28 +50,24 @@ obj_file = "xdp_ip_changer_kern.o" # 로드할 eBPF 오브젝트 파일의 경�
 # 항상 뒷정리(detach)를 하도록 보장하는 안정적인 구조입니다.
 
 try:
-    # --- 4.1. 오브젝트 파일 열기 ---
-    # BPF 클래스를 사용하여 미리 컴파일된 eBPF 오브젝트 파일을 엽니다.
-    # 이 시점에서 libbpf가 파일 내용을 읽고 BPF 맵, 프로그램 등을 파싱합니다.
-    # [가이드라인] libbpf-python 라이브러리의 핵심 기능입니다.
-    # Source: libbpf-python GitHub - https://github.com/libbpf/libbpf-python
-    bpf = BPF(obj_path=obj_file)
+    # --- 4.1. 소스 파일 열기 및 컴파일 ---
+    # BPF 클래스를 사용하여 C 소스 파일을 직접 엽니다.
+    # 이 시점에서 bcc가 내부적으로 clang을 호출하여 소스 코드를 BPF 바이트코드로 컴파일합니다.
+    b = BPF(src_file=c_file)
 
     # --- 4.2. 특정 프로그램 가져오기 ---
-    # 오브젝트 파일 안에는 여러 eBPF 프로그램이 있을 수 있습니다.
-    # C 코드의 함수 이름('xdp_ip_changer')을 사용하여 우리가 필요로 하는 프로그램을 특정합니다.
-    prog = bpf.progs.xdp_ip_changer
+    # 컴파일된 결과물에서 'xdp_ip_changer' 함수를 XDP 타입의 프로그램으로 로드합니다.
+    fn = b.load_func("xdp_ip_changer", BPF.XDP)
 
-    print(f"[*] 컴파일된 프로그램({obj_file})을 장치({device})에 연결합니다...")
+    print(f"[*] 소스 프로그램({c_file})을 장치({device})에 연결합니다...")
 
     # --- 4.3. XDP hook에 연결 (Attach) ---
-    # 가져온 프로그램을 실제 네트워크 장치의 XDP hook에 '연결'합니다.
+    # 로드된 함수를 실제 네트워크 장치의 XDP hook에 '연결'합니다.
     # 이 함수가 성공적으로 실행되면, 이때부터 해당 장치로 들어오는 모든 패킷이
     # 우리의 eBPF 프로그램(xdp_ip_changer)을 거치게 됩니다.
-    # `hook` 객체는 이 연결 자체를 나타내며, 나중에 연결을 끊을 때 사용됩니다.
-    hook = prog.attach_xdp(device)
+    b.attach_xdp(device, fn, 0)
 
-    print(f"[*] 성공적으로 연결되었습니다! (Link ID: {hook.link.id})")
+    print(f"[*] 성공적으로 연결되었습니다!")
     print("[*] 프로그램을 종료하고 분리하려면 Ctrl+C를 누르세요.")
 
     # --- 4.4. 대기 루프 ---
@@ -92,9 +90,8 @@ except Exception as e:
 finally:
     # `finally` 블록은 try문이 성공하든, 예외가 발생하든 **항상** 실행됩니다.
     # 따라서 프로그램 연결을 해제하는 정리 작업에 가장 적합한 위치입니다.
-
-    # `hook` 변수가 성공적으로 생성되었는지 확인한 후에만 detach()를 호출합니다.
-    # (만약 attach 단계 이전에 오류가 나면 'hook' 변수가 없기 때문입니다.)
-    if 'hook' in locals() and hook:
-      hook.detach()
+    
+    # b 객체가 성공적으로 생성되었는지 확인한 후에만 remove_xdp()를 호출합니다.
+    if b:
+      b.remove_xdp(device, 0)
     print("[*] 프로그램이 분리되었습니다. 종료합니다.")
